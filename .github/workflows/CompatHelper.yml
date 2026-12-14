@@ -1,0 +1,32 @@
+name: CompatHelper
+on:
+  schedule:
+    - cron: 0 0 * * *
+  workflow_dispatch:
+permissions:
+  contents: write
+  pull-requests: write
+jobs:
+  CompatHelper:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1'
+      - name: Install CompatHelper
+        run: julia -e 'using Pkg; Pkg.add("CompatHelper")'
+      - name: Run CompatHelper
+        run: |
+          julia -e '
+            using CompatHelper, Pkg
+            registries = [
+              Pkg.RegistrySpec(name = "General",
+                               uuid = "23338594-aafe-5451-b93e-139f81909106",
+                               url = "https://github.com/JuliaRegistries/General.git"),
+            ]
+            subdirs = filter(d -> isfile(joinpath(d, "Project.toml")), ["", "docs", "test"])
+            CompatHelper.main(; registries, subdirs)'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COMPATHELPER_PRIV: ${{ secrets.DOCUMENTER_KEY }}

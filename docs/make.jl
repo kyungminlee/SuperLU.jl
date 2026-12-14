@@ -1,16 +1,23 @@
 using Documenter, SuperLU
 
-makedocs(
+DocMeta.setdocmeta!(SuperLU, :DocTestSetup, :(using SuperLU, SparseArrays, LinearAlgebra); recursive=true)
+
+makedocs(;
     modules=[SuperLU],
-    format=Documenter.HTML(),
-    clean=false,
+    doctest=true,
     sitename="SuperLU.jl",
-    pages=Any[
+    format=Documenter.HTML(prettyurls=!("local" in ARGS)),
+    authors="Kyungmin Lee",
+    checkdocs=:all,
+    pages=[
         "Home" => "index.md",
+        "API" => "api.md",
     ],
 )
 
-deploydocs(
-    repo="github.com/kyungminlee/SuperLU.jl.git",
-    devbranch="dev"
-)
+if !("local" in ARGS)
+    deploydocs(;
+        repo="github.com/kyungminlee/SuperLU.jl.git",
+        devbranch="main",
+    )
+end
