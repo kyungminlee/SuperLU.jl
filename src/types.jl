@@ -1,20 +1,65 @@
+"""
+    SuperLUValueTypes
 
-SuperLUValueTypes = Union{Float32, Float64, ComplexF32, ComplexF64}
+Union of the element types which SuperLU supports: `Float32`, `Float64`, `ComplexF32` and
+`ComplexF64`.
+"""
+const SuperLUValueTypes = Union{Float32, Float64, ComplexF32, ComplexF64}
 
-# mutable struct SuperMatrixWrapper{Tv, StorageFormat<:SuperLUStorageFormat{Tv}}
-#     _supermatrix::SuperMatrix{Tv, StorageFormat}
-#     _store::
-# end
+_get_dtype(::Type{Float32}) = SLU_S
+_get_dtype(::Type{Float64}) = SLU_D
+_get_dtype(::Type{ComplexF32}) = SLU_C
+_get_dtype(::Type{ComplexF64}) = SLU_Z
 
 
-mutable struct LUDecomposition{Tv<:SuperLUValueTypes, Ti<:Union{SuperLUInt}} <: LinearAlgebra.Factorization{Tv}
-    _perm_r::Vector{Ti}
-    _perm_c::Vector{Ti}
-    _L::SuperMatrix
-    _U::SuperMatrix
+"""
+    LUDecomposition{Tv} <: LinearAlgebra.Factorization{Tv}
+
+Sparse LU factorization of a square matrix with elements of type `Tv`, computed by SuperLU.
+It is the return type of [`splu`](@ref).
+
+The factorization `F` of the matrix `A` has the following properties.
+
+| Property   | Description                                                          |
+|:-----------|:---------------------------------------------------------------------|
+| `F.L`      | lower triangular factor with unit diagonal, as a `SparseMatrixCSC`   |
+| `F.U`      | upper triangular factor, as a `SparseMatrixCSC`                      |
+| `F.perm_r` | row permutation, as a vector of indices                              |
+| `F.perm_c` | column permutation, as a vector of indices                           |
+| `F.stat`   | statistics of the factorization, as a [`SuperLU.LUStatistics`](@ref) |
+
+The factors and the permutations satisfy `(F.L * F.U)[F.perm_r, F.perm_c] == A` up to
+rounding errors. Each access of a property makes a new copy of it.
+
+A linear system is solved with `F \\ b`, `transpose(F) \\ b` and `adjoint(F) \\ b`, or in
+place with `LinearAlgebra.ldiv!`.
+"""
+mutable struct LUDecomposition{Tv<:SuperLUValueTypes} <: LinearAlgebra.Factorization{Tv}
+    _perm_r::Vector{SuperLUInt}
+    _perm_c::Vector{SuperLUInt}
+    _L::SuperMatrix{Tv, SCformat{Tv}}
+    _U::SuperMatrix{Tv, NCformat{Tv}}
     _stat::SuperLUStat_t
 end
 
+
+"""
+    LUStatistics
+
+Statistics which SuperLU collects during a factorization. The names of the fields are those
+of the structure `SuperLUStat_t` of SuperLU.
+
+# Fields
+- `panel_histo::Vector{Int}`: histogram of the sizes of the panels
+- `utime::Vector{Float64}`: running time of each phase, in seconds
+- `ops::Vector{Float64}`: number of floating point operations of each phase
+- `TinyPivots::Int`: number of tiny pivots which were replaced
+- `RefineSteps::Int`: number of steps of iterative refinement
+- `expansions::Int`: number of memory expansions
+
+The phases of `utime` and `ops` are indexed by the enumeration `PhaseType` of SuperLU; for
+example, `utime[Int(SuperLU.FACT) + 1]` is the time spent in the numerical factorization.
+"""
 struct LUStatistics
     panel_histo::Vector{Int}
     utime::Vector{Float64}
@@ -24,195 +69,111 @@ struct LUStatistics
     expansions::Int
 end
 
-Base.size(x::LUDecomposition) = (Int(x._L.nrow), Int(x._U.ncol))
-Base.size(x::LUDecomposition, i::Integer) = size(x)[i]
 
-Base.transpose(f::LUDecomposition) = TransposeFact(f)
-if !isdefined(LinearAlgebra, :AdjointFactorization) # VERSION < v"1.10-"
-    Base.adjoint(f::LUDecomposition) = Adjoint(f)
+Base.size(F::LUDecomposition) = (Int(F._L.nrow), Int(F._U.ncol))
+Base.size(F::LUDecomposition, i::Integer) = i <= 2 ? size(F)[i] : 1
+
+function Base.propertynames(F::LUDecomposition, private::Bool=false)
+    names = (:L, :U, :perm_r, :perm_c, :stat)
+    return private ? (names..., fieldnames(typeof(F))...) : names
 end
 
-@inline function Base.getproperty(lu::LUDecomposition{Tv, Ti}, d::Symbol) where {Tv, Ti}
-    if d == :L
-        return extract_L(lu)
-    elseif d == :U
-        return extract_U(lu)
-    elseif d == :perm_r
-        return map((x::Ti) -> x + 1, lu._perm_r)
-    elseif d == :perm_c
-        return map((x::Ti) -> x + 1, lu._perm_c)
-    elseif d == :stat
-        return extract_stat(lu._stat)
+function Base.getproperty(F::LUDecomposition, name::Symbol)
+    if name === :L
+        return _extract_factors(F)[1]
+    elseif name === :U
+        return _extract_factors(F)[2]
+    elseif name === :perm_r
+        return [Int(i) + 1 for i in getfield(F, :_perm_r)]
+    elseif name === :perm_c
+        return [Int(i) + 1 for i in getfield(F, :_perm_c)]
+    elseif name === :stat
+        return _extract_stat(F)
     else
-        getfield(lu, d)
+        return getfield(F, name)
     end
 end
 
 
-function extract_L(A::LUDecomposition{Tv, Ti}) where {Tv, Ti}
-    BASE = 1
-    dtype = _get_dtype(Tv)
-    L = A._L
-    @assert L.Stype == SLU_SC
-    @assert L.Dtype == dtype
-    @assert L.Mtype == SLU_TRLU
-
-    m::Int, n::Int = L.nrow, L.ncol
-
-    Lstore = unsafe_load(Ptr{SCformat{Tv}}(L.Store))
-    sup_to_col = unsafe_wrap(Array, Lstore.sup_to_col, Lstore.nsuper+1)
-    nnzL = let lastl = 0
-        for k in BASE:Lstore.nsuper+BASE
-            fsupc = unsafe_load(Lstore.sup_to_col, k) + BASE
-            istart = unsafe_load(Lstore.rowind_colptr, fsupc)
-            nsupr = unsafe_load(Lstore.rowind_colptr, fsupc+1) - istart
-            upper = 1
-            for j in fsupc:unsafe_load(Lstore.sup_to_col, k+1)
-                SNptr_offset = unsafe_load(Lstore.nzval_colptr, j)
-                lastl += 1
-                for i in upper+1:nsupr
-                    v = unsafe_load(Ptr{Tv}(Lstore.nzval), SNptr_offset+i)
-                    !iszero(v) && (lastl += 1)
-                end
-                upper += 1
-            end
-        end
-        lastl
-    end
-
-    Lval = Vector{Tv}(undef, nnzL)
-    Lrow = Vector{Int}(undef, nnzL)
-    Lcol = Vector{Int}(undef, m+1)
-
-    # copy values
-    let lastl = 0
-        Lcol[1] = BASE
-        for k in BASE:Lstore.nsuper+BASE
-            fsupc = unsafe_load(Lstore.sup_to_col, k) + BASE
-            istart = unsafe_load(Lstore.rowind_colptr, fsupc)
-            nsupr = unsafe_load(Lstore.rowind_colptr, fsupc+1) - istart
-            upper = 1
-            for j in fsupc:unsafe_load(Lstore.sup_to_col, k+1)
-                SNptr_offset = unsafe_load(Lstore.nzval_colptr, j)
-                lastl += 1
-                Lval[lastl] = one(Tv)
-                Lrow[lastl] = unsafe_load(Lstore.rowind, istart + upper) + BASE
-                for i in upper+1:nsupr
-                    v = unsafe_load(Ptr{Tv}(Lstore.nzval), SNptr_offset+i)
+# SuperLU stores L and the diagonal blocks of U together, supernode by supernode: the
+# columns of a supernode share their row indices, and the dense block of a column holds the
+# part of U within the supernode (down to the diagonal) followed by the part of L below the
+# diagonal. The part of U above the supernode is stored separately in compressed columns.
+function _extract_factors(F::LUDecomposition{Tv}) where {Tv}
+    n = size(F, 1)
+    Li, Lj, Lv = Int[], Int[], Tv[]
+    Ui, Uj, Uv = Int[], Int[], Tv[]
+    GC.@preserve F begin
+        Lstore = unsafe_load(F._L.Store)
+        Ustore = unsafe_load(F._U.Store)
+        sup_to_col = unsafe_wrap(Array, Lstore.sup_to_col, Lstore.nsuper + 2)
+        rowind_colptr = unsafe_wrap(Array, Lstore.rowind_colptr, n + 1)
+        nzval_colptr = unsafe_wrap(Array, Lstore.nzval_colptr, n + 1)
+        rowind = unsafe_wrap(Array, Lstore.rowind, rowind_colptr[n + 1])
+        nzval = unsafe_wrap(Array, Lstore.nzval, nzval_colptr[n + 1])
+        ucolptr = unsafe_wrap(Array, Ustore.colptr, n + 1)
+        urowind = unsafe_wrap(Array, Ustore.rowind, ucolptr[n + 1])
+        unzval = unsafe_wrap(Array, Ustore.nzval, ucolptr[n + 1])
+        for k in 1:(Lstore.nsuper + 1)
+            first_column = sup_to_col[k] + 1
+            last_column = Int(sup_to_col[k + 1])
+            row_offset = rowind_colptr[first_column]
+            row_count = rowind_colptr[first_column + 1] - row_offset
+            for j in first_column:last_column
+                diagonal = j - first_column + 1
+                for p in (ucolptr[j] + 1):ucolptr[j + 1]
+                    v = unzval[p]
                     if !iszero(v)
-                        lastl += 1
-                        Lval[lastl] = v
-                        Lrow[lastl] = unsafe_load(Lstore.rowind, istart + i) + BASE
+                        push!(Ui, urowind[p] + 1); push!(Uj, j); push!(Uv, v)
                     end
                 end
-                Lcol[j+1] = lastl + 1
-                upper += 1
-            end
-        end
-    end
-    return SparseMatrixCSC{Tv, Int}(m, n, Lcol, Lrow, Lval)
-end
-
-
-function extract_U(A::LUDecomposition{Tv, Ti}) where {Tv, Ti}
-    dtype = _get_dtype(Tv)
-    BASE = 1
-    L, U = A._L, A._U
-
-    @assert U.Stype == SLU_NC
-    @assert U.Dtype == dtype
-    @assert U.Mtype == SLU_TRU
-
-    m::Int, n::Int = U.nrow, U.ncol
-
-    Lstore = unsafe_load(Ptr{SCformat{Tv}}(L.Store))
-    Ustore = unsafe_load(Ptr{NCformat{Tv}}(U.Store))
-
-    sup_to_col = unsafe_wrap(Array, Lstore.sup_to_col, Lstore.nsuper+1)
-
-    nnzU = let lastu = 0
-        for k in BASE:Lstore.nsuper+BASE
-            fsupc = unsafe_load(Lstore.sup_to_col, k) + BASE
-            istart = unsafe_load(Lstore.rowind_colptr, fsupc)
-            nsupr = unsafe_load(Lstore.rowind_colptr, fsupc+1) - istart
-            upper = 1
-            for j in fsupc:unsafe_load(Lstore.sup_to_col, k+1)
-                SNptr_offset = unsafe_load(Lstore.nzval_colptr, j)
-                for i in unsafe_load(Ustore.colptr, j)+1:unsafe_load(Ustore.colptr, j+1)
-                    v = unsafe_load(Ptr{Tv}(Ustore.nzval), i)
-                    !iszero(v) && (lastu += 1)
-                end
-                for i in 1:upper
-                    v = unsafe_load(Ptr{Tv}(Lstore.nzval), SNptr_offset + i)
-                    !iszero(v) && (lastu += 1)
-                end
-                upper += 1
-            end
-        end
-        lastu
-    end
-
-    Uval = Vector{Tv}(undef, nnzU)
-    Urow = Vector{Int}(undef, nnzU)
-    Ucol = Vector{Int}(undef, m+1)
-
-    # copy values
-    let lastu = 0
-        Ucol[1] = BASE
-        for k in BASE:Lstore.nsuper+BASE
-            fsupc = unsafe_load(Lstore.sup_to_col, k) + BASE
-            istart = unsafe_load(Lstore.rowind_colptr, fsupc)
-            nsupr = unsafe_load(Lstore.rowind_colptr, fsupc+1) - istart
-            upper = 1
-            for j in fsupc:unsafe_load(Lstore.sup_to_col, k+1)
-                SNptr_offset = unsafe_load(Lstore.nzval_colptr, j)
-                for i in unsafe_load(Ustore.colptr, j)+1:unsafe_load(Ustore.colptr, j+1)
-                    v = unsafe_load(Ptr{Tv}(Ustore.nzval), i)
-                    if !iszero(v)
-                        lastu += 1
-                        Uval[lastu] = v
-                        Urow[lastu] = unsafe_load(Ustore.rowind, i)
+                value_offset = nzval_colptr[j]
+                for p in 1:row_count
+                    i = rowind[row_offset + p] + 1
+                    v = nzval[value_offset + p]
+                    if p <= diagonal
+                        if !iszero(v)
+                            push!(Ui, i); push!(Uj, j); push!(Uv, v)
+                        end
+                        if p == diagonal
+                            push!(Li, i); push!(Lj, j); push!(Lv, one(Tv))
+                        end
+                    elseif !iszero(v)
+                        push!(Li, i); push!(Lj, j); push!(Lv, v)
                     end
                 end
-                for i in 1:upper
-                    v = unsafe_load(Ptr{Tv}(Lstore.nzval), SNptr_offset + i)
-                    if !iszero(v)
-                        lastu += 1
-                        Uval[lastu] = v
-                        Urow[lastu] = unsafe_load(Lstore.rowind, istart + i) + BASE
-                    end
-                end
-                Ucol[j+1] = lastu + 1
-                upper += 1
             end
         end
     end
-    return SparseMatrixCSC{Tv, Int}(m, n, Ucol, Urow, Uval)
+    return (sparse(Li, Lj, Lv, n, n), sparse(Ui, Uj, Uv, n, n))
 end
 
 
-function extract_stat(stat::SuperLUStat_t)
-    panel_size = sp_ienv(1)
-    relax = sp_ienv(2)
-    w = max(panel_size, relax)
-    n_phases = Int(NPHASES)
-
-    panel_histo = Vector{Int}(undef, w+1)
-    utime = Vector{Float64}(undef, n_phases)
-    ops = Vector{Float64}(undef, n_phases)
-    copy!(panel_histo, unsafe_wrap(Array, stat.panel_histo, w+1))
-    copy!(utime, unsafe_wrap(Array, stat.utime, n_phases))
-    copy!(ops, unsafe_wrap(Array, stat.ops, n_phases))
-    return LUStatistics(panel_histo, utime, ops, stat.TinyPivots, stat.RefineSteps, stat.expansions)
+function _extract_stat(F::LUDecomposition)
+    width = max(sp_ienv(1), sp_ienv(2)) + 1
+    phases = Int(NPHASES)
+    GC.@preserve F begin
+        stat = F._stat
+        panel_histo = Vector{Int}(unsafe_wrap(Array, stat.panel_histo, width))
+        utime = Vector{Float64}(unsafe_wrap(Array, stat.utime, phases))
+        ops = Vector{Float64}(unsafe_wrap(Array, stat.ops, phases))
+        return LUStatistics(panel_histo, utime, ops, stat.TinyPivots, stat.RefineSteps, stat.expansions)
+    end
 end
 
 
-function Base.show(io::IO, mime::MIME{Symbol("text/plain")}, F::LUDecomposition)
-    println(io, summary(F))
-    println(io, "L factor:")
-    show(io, mime, F.L)
+function Base.show(io::IO, F::LUDecomposition)
+    (m, n) = size(F)
+    print(io, m, "×", n, " ", typeof(F))
+end
+
+function Base.show(io::IO, mime::MIME"text/plain", F::LUDecomposition)
+    (L, U) = _extract_factors(F)
+    show(io, F)
+    println(io, "\nL factor:")
+    show(io, mime, L)
     println(io, "\nU factor:")
-    show(io, mime, F.U)
+    show(io, mime, U)
     println(io, "\nRow permutation:")
     show(io, mime, F.perm_r)
     println(io, "\nColumn permutation:")

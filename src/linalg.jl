@@ -1,25 +1,35 @@
+using LinearAlgebra: AdjointFactorization, TransposeFactorization
 
-function LinearAlgebra.ldiv!(a::LUDecomposition{Tv, SuperLUInt}, b::StridedVecOrMat{Tv}) where {Tv}
-    solve!(a, b)
-    return b
+function LinearAlgebra.ldiv!(F::LUDecomposition{Tv}, B::StridedVecOrMat{Tv}) where {Tv}
+    return _solve!(F, B, NOTRANS)
 end
 
-function LinearAlgebra.ldiv!(a::TransposeFact{Tv, LUDecomposition{Tv, SuperLUInt}}, b::StridedVecOrMat{Tv}) where {Tv}
-    solve!(a.parent, b, TRANS)
-    return b
+function LinearAlgebra.ldiv!(
+    F::TransposeFactorization{Tv, LUDecomposition{Tv}},
+    B::StridedVecOrMat{Tv}
+) where {Tv}
+    return _solve!(parent(F), B, TRANS)
 end
 
-function LinearAlgebra.ldiv!(a::AdjointFact{Tv, LUDecomposition{Tv, SuperLUInt}}, b::StridedVecOrMat{Tv}) where {Tv}
-    solve!(a.parent, b, CONJ)
-    return b
+function LinearAlgebra.ldiv!(
+    F::AdjointFactorization{Tv, LUDecomposition{Tv}},
+    B::StridedVecOrMat{Tv}
+) where {Tv}
+    return _solve!(parent(F), B, CONJ)
 end
 
-# not sure why Julia only implements \ for NoTrans and Adjoint.
-function Base.:(\)(tF::TransposeFact{Tv,LUDecomposition{Tv, Ti}}, B::AbstractVecOrMat) where {Tv, Ti}
-    Base.require_one_based_indexing(B)
-    F = tF.parent
-    TFB = typeof(oneunit(eltype(B)) / oneunit(eltype(F)))
-    BB = similar(B, TFB, size(B))
-    copyto!(BB, B)
-    ldiv!(tF, BB)
+# A real factorization with a complex right hand side: the real and the imaginary parts are
+# solved separately.
+function LinearAlgebra.ldiv!(
+    F::Union{
+        LUDecomposition{Tv},
+        TransposeFactorization{Tv, LUDecomposition{Tv}},
+        AdjointFactorization{Tv, LUDecomposition{Tv}}
+    },
+    B::StridedVecOrMat{Complex{Tv}}
+) where {Tv<:Union{Float32, Float64}}
+    real_part = ldiv!(F, real(B))
+    imaginary_part = ldiv!(F, imag(B))
+    B .= complex.(real_part, imaginary_part)
+    return B
 end

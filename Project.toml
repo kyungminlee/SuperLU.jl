@@ -1,7 +1,7 @@
 name = "SuperLU"
 uuid = "149cae9a-b337-42bd-ac98-00096b14e8a3"
-authors = ["Kyungmin Lee <kyungmin.lee.42@gmail.com>"]
-version = "0.1.1"
+authors = ["Kyungmin Lee"]
+version = "0.2.0"
 
 [deps]
 CEnum = "fa961155-64e5-5f13-b03f-caf6b980ea82"
@@ -10,12 +10,19 @@ SparseArrays = "2f01184e-e22b-5df5-ae63-d93ebab69eaf"
 SuperLU_jll = "f391fee2-5786-5cc9-9662-0e362ec949e2"
 
 [compat]
-julia = "1.4"
-CEnum = "0.5"
+Aqua = "0.8"
+CEnum = "0.5, 1"
+LinearAlgebra = "1"
+Random = "1"
+SparseArrays = "1"
+SuperLU_jll = "5.3, 7"
+Test = "1"
+julia = "1.10"
 
 [extras]
-SuiteSparse = "4607b0f0-06f3-5cda-b6b1-a6196a1729e9"
+Aqua = "4c88cf16-eb10-579e-8560-4a9242c79595"
+Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]
-test = ["Test", "SuiteSparse"]
+test = ["Aqua", "Random", "Test"]
