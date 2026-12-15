@@ -2,8 +2,9 @@
 Documenter = "e30172f5-a6a5-5a46-863b-614d45cd2de4"
 SuperLU = "149cae9a-b337-42bd-ac98-00096b14e8a3"
 
-[sources]
-SuperLU = {path = "/home/kyungminlee/Projects/sandbox/julia-libs/SuperLU.jl"}
+[sources.SuperLU]
+path = "/home/kyungminlee/Projects/sandbox/julia-libs/SuperLU.jl"
 
 [compat]
 Documenter = "1"
+SuperLU = "0.2"
